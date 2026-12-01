@@ -1,4 +1,4 @@
-//! Read main IWDs in the verified native priority. Never use raw/images.
+//! Read every main IWD in its existing priority, then loose custom colour images.
 use crate::iwi;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -33,6 +33,8 @@ struct OpenArchive {
 
 pub struct Textures {
     sources: HashMap<String, Source>,
+    loose_images: HashMap<String, PathBuf>,
+    pub fingerprint: String,
     cache: PathBuf,
     pub archives: Vec<String>,
     open_archives: Mutex<HashMap<PathBuf, OpenArchive>>,
@@ -54,6 +56,35 @@ pub fn archive_priority(names: &mut [String]) {
     });
 }
 
+// Loose images fill gaps without changing which IWD wins a duplicate.
+// Do not follow directory links while walking custom image subfolders.
+fn loose_image_files(directory: &Path) -> Result<Vec<(PathBuf, fs::Metadata)>, String> {
+    let mut files = Vec::new();
+    if !directory.is_dir() {
+        return Ok(files);
+    }
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in fs::read_dir(&folder).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let kind = entry.file_type().map_err(|error| error.to_string())?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .is_some_and(|value| value.eq_ignore_ascii_case("iwi"))
+            {
+                let metadata = entry.metadata().map_err(|error| error.to_string())?;
+                files.push((entry.path(), metadata));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(files)
+}
+
 impl Textures {
     pub fn scan(root: &Path, cache: PathBuf) -> Result<Self, String> {
         let mut archives = Vec::new();
@@ -71,12 +102,30 @@ impl Textures {
             }
         }
         archive_priority(&mut archives);
-        if archives.is_empty() {
-            return Err("No IWD archives found in the game's main folder.".into());
+        let image_folder = root.join("raw/images");
+        let loose_files = loose_image_files(&image_folder)?;
+        if archives.is_empty() && loose_files.is_empty() {
+            return Err("No IWD archives or loose raw/images IWI files found.".into());
         }
-        // Validate every archive's metadata before trusting the saved lookup.
-        // The priority order and winner selection below remain unchanged.
-        let mut fingerprint = format!("iwd-image-sources-1|{}", root.display());
+        // Loose additions, edits and removals must invalidate model eligibility
+        // and thumbnails too, not just the decoded image cache.
+        let mut loose_images = HashMap::new();
+        let mut fingerprint = format!("iwd-and-loose-image-sources-2|{}", root.display());
+        for (path, metadata) in loose_files {
+            let relative = path
+                .strip_prefix(&image_folder)
+                .map_err(|error| error.to_string())?;
+            let relative = relative.to_string_lossy().replace('\\', "/").to_lowercase();
+            let image = relative[..relative.len() - 4].to_owned();
+            let modified = metadata
+                .modified()
+                .map_err(|error| error.to_string())?
+                .duration_since(UNIX_EPOCH)
+                .map_err(|error| error.to_string())?
+                .as_nanos();
+            fingerprint.push_str(&format!("|loose:{relative}:{}:{modified}", metadata.len()));
+            loose_images.entry(image).or_insert(path);
+        }
         for name in &archives {
             let metadata =
                 fs::metadata(root.join("main").join(name)).map_err(|error| error.to_string())?;
@@ -95,6 +144,8 @@ impl Textures {
                 if saved.fingerprint == fingerprint {
                     return Ok(Self {
                         sources: saved.sources,
+                        loose_images,
+                        fingerprint,
                         cache,
                         archives,
                         open_archives: Mutex::new(HashMap::new()),
@@ -134,6 +185,8 @@ impl Textures {
         }
         Ok(Self {
             sources: saved.sources,
+            loose_images,
+            fingerprint: saved.fingerprint,
             cache,
             archives,
             open_archives: Mutex::new(HashMap::new()),
@@ -141,7 +194,8 @@ impl Textures {
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.sources.contains_key(&name.to_lowercase())
+        let name = name.to_lowercase();
+        self.sources.contains_key(&name) || self.loose_images.contains_key(&name)
     }
 
     pub fn archive_for(&self, name: &str) -> Option<String> {
@@ -157,17 +211,29 @@ impl Textures {
         if ![512, 2048].contains(&max_size) {
             return Err("Unsupported preview size.".into());
         }
-        let source = self
-            .sources
-            .get(&name.to_lowercase())
-            .ok_or_else(|| format!("Missing colour image: {name}"))?;
-        let metadata = fs::metadata(&source.archive).map_err(|error| error.to_string())?;
-        let key = digest(
-            format!(
-                "{}|{}|{}|{}|{:?}|{max_size}",
+        let image = name.to_lowercase();
+        let archive_source = self.sources.get(&image);
+        let source_path = match archive_source {
+            Some(source) => source.archive.as_path(),
+            None => self
+                .loose_images
+                .get(&image)
+                .map(PathBuf::as_path)
+                .ok_or_else(|| format!("Missing colour image: {name}"))?,
+        };
+        let metadata = fs::metadata(source_path).map_err(|error| error.to_string())?;
+        let identity = match archive_source {
+            Some(source) => format!(
+                "{}|{}|{}",
                 source.archive.display(),
                 source.entry,
-                source.crc,
+                source.crc
+            ),
+            None => format!("loose|{}", source_path.display()),
+        };
+        let key = digest(
+            format!(
+                "{identity}|{}|{:?}|{max_size}",
                 metadata.len(),
                 metadata.modified()
             )
@@ -188,11 +254,12 @@ impl Textures {
                 }
             }
         }
-        if source.size > 128 * 1024 * 1024 {
+        let source_size = archive_source.map_or(metadata.len(), |source| source.size);
+        if source_size > 128 * 1024 * 1024 {
             return Err("Colour image exceeds the supported file size.".into());
         }
         let mut input = Vec::new();
-        {
+        if let Some(source) = archive_source {
             // Reuse the parsed central directory, not decoded image buffers.
             // Reopen a live archive if its metadata changes while browsing.
             let modified = metadata.modified().map_err(|error| error.to_string())?;
@@ -225,6 +292,15 @@ impl Textures {
                 .take(128 * 1024 * 1024 + 1)
                 .read_to_end(&mut input)
                 .map_err(|error| error.to_string())?;
+        } else {
+            File::open(source_path)
+                .map_err(|error| error.to_string())?
+                .take(128 * 1024 * 1024 + 1)
+                .read_to_end(&mut input)
+                .map_err(|error| error.to_string())?;
+        }
+        if input.len() > 128 * 1024 * 1024 {
+            return Err("Colour image exceeds the supported file size.".into());
         }
         let levels = iwi::decode(&input)?;
         let level = levels

@@ -144,11 +144,6 @@ fn group(name: &str) -> &str {
     }
 }
 
-fn stamp(path: &Path, output: &mut String) -> Result<(), String> {
-    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
-    stamp_metadata(path, &metadata, output)
-}
-
 fn stamp_metadata(path: &Path, metadata: &fs::Metadata, output: &mut String) -> Result<(), String> {
     let time = metadata
         .modified()
@@ -227,9 +222,9 @@ impl Catalog {
         for (path, metadata) in &paths {
             stamp_metadata(path, metadata, &mut fingerprint)?;
         }
-        for name in &self.textures.as_ref().unwrap().archives {
-            stamp(&self.root.join("main").join(name), &mut fingerprint)?;
-        }
+        // Include loose custom image changes so hidden models and thumbnails
+        // are reconsidered on the next scan.
+        fingerprint.push_str(&self.textures.as_ref().unwrap().fingerprint);
         let key = digest(fingerprint.as_bytes());
         progress(ScanProgress {
             phase: "cache",

@@ -4,7 +4,9 @@ Browse World at War's Modtools models and find a filename by eye. Click a thumbn
 
 WaW Model Viewer is not affiliated with Treyarch, Activision or any modding community.
 
-![WaW Model Viewer](images/waw-model-viewer.png)
+![WaW Model Viewer — custom model preview](images/preview-cod4-model.png)
+
+[Other preview](images/waw-model-viewer.png)
 
 ## Download and run
 
@@ -15,6 +17,8 @@ WaW Model Viewer is not affiliated with Treyarch, Activision or any modding comm
 You do not need Node.js, Rust or VS Code to use the EXE. Windows needs [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/#download-section), usually already installed; if missing, install its **Evergreen Bootstrapper**.
 
 ## Browse models
+
+Custom models installed in `raw/xmodel` are included. Colour images come from every `main/*.iwd`, with `raw/images` (including subfolders) used when no IWD contains that image. IWD duplicate priority stays unchanged. Click **Rescan** after installing custom assets. Custom models need their compiled Modtools mesh, skeleton and material files too.
 
 Search or choose a name group, then click a thumbnail. **With playable animations** shows only models with verified animation choices and works alongside both filters. Name groups use filename prefixes: **Props (anim_)** is a naming group, not a promise of animations. Drag to rotate, wheel to zoom, or right-drag to pan. **Copy name** copies the filename.
 
